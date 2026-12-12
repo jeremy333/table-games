@@ -4,6 +4,7 @@ import {
   createInvite, acceptReply, answerInvite, decodeSignal, extractCode, wrapChannel, whenOpen,
 } from './net.js';
 import { openOnlineTable, joinOnlineTable, extractHostId, relayAvailable, newTableId } from './net.js';
+import { REMOTE_URL } from './config.js';
 import { qrSvg, startScanner } from './qr.js';
 import {
   CATALOG, catalogEntry, playersText, searchGames, loadGame, getLoadedGame, gameSource,
@@ -312,8 +313,14 @@ document.addEventListener('visibilitychange', () => {
 // losing the page pauses the game instead of ending it. Players keep their seat
 // and wait; when the host comes back they reconnect on their own.
 
-const TABLE_KEY = 'tg-table';
-const SEAT_KEY = 'tg-seat';
+// A phone can have several paused tables (as host) and several seats (as a
+// player). Only one table is live on a phone at a time: opening another one
+// pauses the current one, and its players wait in their seats.
+
+const TABLES_KEY = 'tg-tables'; // { tableId: saved table }
+const SEATS_KEY = 'tg-seats';   // { hostId: saved seat }
+const OLD_TABLE_KEY = 'tg-table';
+const OLD_SEAT_KEY = 'tg-seat';
 
 function readJSON(key) {
   try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch { return null; }
@@ -323,29 +330,59 @@ function writeJSON(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage full or blocked */ }
 }
 
+// Move a table or seat saved by the older one-at-a-time version into the lists.
+(function migrateSaves() {
+  const t = readJSON(OLD_TABLE_KEY);
+  if (t && t.tableId) writeJSON(TABLES_KEY, { ...(readJSON(TABLES_KEY) || {}), [t.tableId]: t });
+  const st = readJSON(OLD_SEAT_KEY);
+  if (st && st.hostId) writeJSON(SEATS_KEY, { ...(readJSON(SEATS_KEY) || {}), [st.hostId]: st });
+  localStorage.removeItem(OLD_TABLE_KEY);
+  localStorage.removeItem(OLD_SEAT_KEY);
+})();
+
+function tableMap() {
+  const m = readJSON(TABLES_KEY);
+  return m && typeof m === 'object' ? m : {};
+}
+
 function saveTable() {
   const host = app.host;
-  if (!host || host.ending || host.closingOut) return;
-  writeJSON(TABLE_KEY, {
-    v: 1,
-    savedAt: Date.now(),
-    tableId: host.tableId,
-    net: host.net,
-    players: host.players.map((p) => ({ name: p.name, pid: p.pid || null })),
-    gameId: host.gameId,
-    playing: host.playing || null,
-    state: host.state || null,
-    chat: (host.chat || []).slice(-CHAT_KEEP),
+  if (!host || host.ending || host.closingOut || !host.tableId) return;
+  writeJSON(TABLES_KEY, {
+    ...tableMap(),
+    [host.tableId]: {
+      v: 1,
+      savedAt: Date.now(),
+      tableId: host.tableId,
+      net: host.net,
+      players: host.players.map((p) => ({ name: p.name, pid: p.pid || null })),
+      gameId: host.gameId,
+      playing: host.playing || null,
+      state: host.state || null,
+      chat: (host.chat || []).slice(-CHAT_KEEP),
+    },
   });
 }
 
-function savedTable() {
-  const t = readJSON(TABLE_KEY);
-  return t && t.v === 1 && Array.isArray(t.players) && t.players.length ? t : null;
+const validTable = (t) => t && t.v === 1 && Array.isArray(t.players) && t.players.length;
+
+function savedTable(id) {
+  const t = tableMap()[id];
+  return validTable(t) ? t : null;
 }
 
-function clearSavedTable() {
-  localStorage.removeItem(TABLE_KEY);
+// Paused tables, newest first (never the one that's live on this phone now).
+function savedTables() {
+  return Object.values(tableMap()).filter(validTable)
+    .filter((t) => !app.host || t.tableId !== app.host.tableId)
+    .sort((x, y) => (y.savedAt || 0) - (x.savedAt || 0));
+}
+
+function clearSavedTable(id = app.host?.tableId) {
+  if (!id) return;
+  const m = tableMap();
+  delete m[id];
+  writeJSON(TABLES_KEY, m);
 }
 
 function tableSummary(t) {
@@ -355,25 +392,45 @@ function tableSummary(t) {
   return name ? `${name} ${who}` : `Your table ${who}`;
 }
 
-// Players: remember the table so they can find their way back to their seat.
+function agoText(ts) {
+  const mins = Math.max(1, Math.round((Date.now() - (ts || Date.now())) / 60000));
+  return mins < 60 ? `${mins} min ago` : mins < 1440 ? `${Math.round(mins / 60)} hr ago` : `${Math.round(mins / 1440)} days ago`;
+}
+
+// Players: remember each table so they can find their way back to their seat.
+function seatMap() {
+  const m = readJSON(SEATS_KEY);
+  return m && typeof m === 'object' ? m : {};
+}
+
 function saveSeat(g) {
-  if (!g.seat) return;
-  writeJSON(SEAT_KEY, { ...g.seat, host: g.host || g.seat.host || '', savedAt: Date.now() });
+  if (!g.seat || !g.seat.hostId) return;
+  writeJSON(SEATS_KEY, { ...seatMap(), [g.seat.hostId]: { ...g.seat, host: g.host || g.seat.host || '', gameId: g.gameId || g.seat.gameId || null, savedAt: Date.now() } });
 }
 
-function clearSeat() {
-  localStorage.removeItem(SEAT_KEY);
+function clearSeat(hostId = app.guest?.seat?.hostId) {
+  if (!hostId) return;
+  const m = seatMap();
+  delete m[hostId];
+  writeJSON(SEATS_KEY, m);
 }
 
-function savedSeat() {
-  const s = readJSON(SEAT_KEY);
-  // A seat is only useful for a few days; after that the table is surely gone.
-  return s && s.hostId && Date.now() - (s.savedAt || 0) < 3 * 24 * 3600 * 1000 ? s : null;
+// A seat is only useful for a couple of weeks; after that the table is surely gone.
+const SEAT_DAYS = 14;
+function savedSeat(hostId) {
+  const st = seatMap()[hostId];
+  return st && st.hostId && Date.now() - (st.savedAt || 0) < SEAT_DAYS * 24 * 3600 * 1000 ? st : null;
+}
+
+function savedSeats() {
+  return Object.keys(seatMap()).map(savedSeat).filter(Boolean)
+    .filter((st) => !app.guest || st.hostId !== app.guest.seat?.hostId)
+    .sort((x, y) => (y.savedAt || 0) - (x.savedAt || 0));
 }
 
 // Rebuild the host from the saved table and open it on the same link.
-async function resumeTable(opts = {}) {
-  const t = savedTable();
+async function resumeTable(id, opts = {}) {
+  const t = savedTable(id);
   if (!t) return showHome();
   resetChat();
   app.host = {
@@ -426,10 +483,12 @@ async function resumeTable(opts = {}) {
     return;
   }
   host.resuming = false;
-  if (host.state && getGame(host.playing)) renderHostTable();
+  host.movingToRemote = !!opts.toRemote;
+  if (host.movingToRemote) showMoveToRemote();
+  else if (host.state && getGame(host.playing)) renderHostTable();
   else showLobby();
   saveTable();
-  toast('Your table is back. Players will reconnect on their own.');
+  if (!host.movingToRemote) toast('Your table is back. Players will reconnect on their own.');
 }
 
 // Close a resumed table that's only open to tell players it ended.
@@ -445,9 +504,12 @@ function showLeaveChoice() {
   screen(
     h('button', { class: 'back', onclick: back }, '‹ Back'),
     h('h2', {}, 'Leave the table?'),
-    h('p', {}, 'If you pause, everyone keeps their seat and their phone waits for you. Open Table Games again any time and tap Resume.'),
+    h('p', {}, 'If you pause, everyone keeps their seat and their phone waits for you. Open Table Games again any time and tap Resume. You can have several tables paused at once.'),
     h('div', { class: 'stack' },
       h('button', { class: 'primary big', onclick: pauseHosting }, 'Pause and leave'),
+      host.state && getGame(host.playing)?.remote && remoteOn()
+        ? h('button', { class: 'big', onclick: () => { host.movingToRemote = true; showMoveToRemote(); } }, 'Move the game to remote')
+        : null,
       h('button', { class: 'big', onclick: () => { if (confirm('End this table for everyone? The game can’t be resumed.')) { clearSavedTable(); endHosting(); } } }, 'End the table for everyone'),
       h('button', { class: 'quiet', onclick: back }, 'Stay')),
   );
@@ -470,30 +532,515 @@ window.addEventListener('pagehide', () => {
   try { sendToGuests(() => ({ t: 'hostPaused' })); } catch { /* closing anyway */ }
 });
 
-function pausedTableBanner() {
-  const t = savedTable();
-  if (!t) return null;
-  const mins = Math.max(1, Math.round((Date.now() - (t.savedAt || Date.now())) / 60000));
-  const ago = mins < 60 ? `${mins} min ago` : mins < 1440 ? `${Math.round(mins / 60)} hr ago` : `${Math.round(mins / 1440)} days ago`;
-  return h('section', { class: 'game-banner paused-banner' },
-    h('div', {},
-      h('strong', {}, 'Your table is paused'),
-      h('span', {}, `${tableSummary(t)} · paused ${ago}. Everyone is waiting for you.`)),
-    h('div', { class: 'row' },
-      h('button', { class: 'primary', onclick: () => resumeTable() }, 'Resume'),
-      h('button', { class: 'quiet', onclick: () => { if (confirm('End this table for everyone? The game can’t be resumed.')) resumeTable({ endOnly: true }); } }, 'End it')));
+function canMoveToRemote(t) {
+  const game = t.playing && getGame(t.playing);
+  const entry = t.playing && catalogEntry(t.playing);
+  return remoteOn() && !!t.state && (game ? !!game.remote : !!entry) && t.players.length > 1;
 }
 
-function seatBanner() {
-  const seat = savedSeat();
-  if (!seat || savedTable()) return null;
-  return h('section', { class: 'game-banner paused-banner' },
+function pausedTablesSection() {
+  const tables = savedTables();
+  if (!tables.length) return null;
+  return h('section', { class: 'saved-list' },
+    h('h3', { class: 'section' }, tables.length > 1 ? 'Your paused tables' : 'Your paused table'),
+    tables.map((t) => h('div', { class: 'game-banner paused-banner' },
+      h('div', {},
+        h('strong', {}, tableSummary(t)),
+        h('span', {}, `Paused ${agoText(t.savedAt)}. Everyone is waiting for you.`)),
+      h('div', { class: 'row' },
+        h('button', { class: 'primary', onclick: () => { if (!needName()) resumeTable(t.tableId); } }, 'Resume'),
+        canMoveToRemote(t) ? h('button', { class: 'quiet', onclick: () => { if (!needName()) resumeTable(t.tableId, { toRemote: true }); } }, 'Move to remote') : null,
+        h('button', { class: 'quiet', onclick: () => { if (confirm(`End ${tableSummary(t)} for everyone? The game can’t be resumed.`)) resumeTable(t.tableId, { endOnly: true }); } }, 'End it')))));
+}
+
+function seatsSection() {
+  const seats = savedSeats();
+  if (!seats.length) return null;
+  return h('section', { class: 'saved-list' },
+    h('h3', { class: 'section' }, seats.length > 1 ? 'Your seats at other tables' : 'Your seat at another table'),
+    seats.map((st) => h('div', { class: 'game-banner paused-banner' },
+      h('div', {},
+        h('strong', {}, `${st.host ? st.host + '’s' : 'A'} table${st.gameId && catalogEntry(st.gameId) ? ` · ${catalogEntry(st.gameId).name}` : ''}`),
+        h('span', {}, `Left ${agoText(st.savedAt)}. Your seat and cards are waiting.`)),
+      h('div', { class: 'row' },
+        h('button', { class: 'primary', onclick: () => { if (!needName()) connectOnline(st.hostId, st.net, true); } }, 'Return to table'),
+        h('button', { class: 'quiet', onclick: () => { clearSeat(st.hostId); showHome(); } }, 'Forget it')))));
+}
+
+// ---------- moving a table game to remote ----------
+// The game in progress continues as a remote game, with everyone in the same
+// seat and the same cards. Every player needs to be connected for a moment to
+// get their seat.
+
+function showMoveToRemote() {
+  const host = app.host;
+  if (!host) return showHome();
+  clearTimeout(host.moveTimer);
+  host.moveTimer = setTimeout(() => { if (app.host === host && host.movingToRemote && document.querySelector('.move-list')) showMoveToRemote(); }, 1500);
+  const game = getGame(host.playing);
+  if (!host.state || !game || !game.remote || !remoteOn()) {
+    host.movingToRemote = false;
+    toast('This game can’t be moved to remote.');
+    return host.state ? renderHostTable() : showLobby();
+  }
+  const seated = host.players.slice(0, host.state.names.length);
+  const missing = seated.filter((p, i) => i > 0 && !p.conn);
+  const back = () => { host.movingToRemote = false; renderHostTable(); };
+  screen(
+    h('button', { class: 'back', onclick: back }, '‹ Back to the game'),
+    h('h2', {}, `Move ${game.name} to remote`),
+    h('p', {}, 'The game continues online from exactly where it is. Everyone plays their turn whenever they get to it and gets a phone notification when it’s their turn.'),
+    h('ul', { class: 'players move-list' }, seated.map((p, i) => h('li', {},
+      h('strong', {}, i === 0 ? `${p.name} (you)` : p.name), ' ',
+      h('span', { class: i === 0 || p.conn ? 'ready' : 'waiting' }, i === 0 || p.conn ? 'ready' : 'waiting to reconnect…')))),
+    missing.length ? h('p', { class: 'note' }, `Each player needs to open Table Games for a moment to get their seat. Their phone reconnects on its own if their game screen is open; otherwise they can tap Return to table.`) : null,
+    h('button', {
+      class: 'primary big', disabled: !!missing.length,
+      onclick: () => moveToRemote(),
+    }, missing.length ? `Waiting for ${missing.map((p) => p.name).join(', ')}` : 'Move to remote now'),
+  );
+}
+
+async function moveToRemote() {
+  const host = app.host;
+  const game = getGame(host.playing);
+  const seated = host.players.slice(0, host.state.names.length);
+  if (seated.some((p, i) => i > 0 && !p.conn)) return showMoveToRemote();
+  screen(h('h2', {}, 'Moving the game online…'), h('p', { class: 'status mine' }, 'Everyone keeps their seat and cards.'));
+  let made;
+  try {
+    made = await remoteCall('/tables', { gameId: host.playing, names: host.state.names, options: optionsFor(game), state: host.state });
+  } catch {
+    made = { error: 'Couldn’t reach the remote-games service. Check your internet.' };
+  }
+  if (app.host !== host) return;
+  if (made.error) { toast(made.error); host.movingToRemote = false; return renderHostTable(); }
+  handOutRemoteSeats(made, host.playing, host.state.names);
+}
+
+// ---------- remote games (play over days, with turn notifications) ----------
+// A game whose file says `remote: true` can be started as a remote game: it
+// lives on the remote-games service (remote/worker.js) instead of the host's
+// phone. Each phone keeps its seat (a private token) and opens the game from
+// the home screen or a notification, whenever it likes.
+
+const REMOTE_KEY = 'tg-remote';
+const remoteOn = () => !!REMOTE_URL;
+const remoteApi = (path) => REMOTE_URL.replace(/\/+$/, '') + '/api' + path;
+
+function remoteSeats() {
+  const list = readJSON(REMOTE_KEY);
+  return Array.isArray(list) ? list : [];
+}
+
+function saveRemoteSeat(seat) {
+  writeJSON(REMOTE_KEY, [seat, ...remoteSeats().filter((s) => s.code !== seat.code)]);
+}
+
+function forgetRemoteSeat(code) {
+  writeJSON(REMOTE_KEY, remoteSeats().filter((s) => s.code !== code));
+}
+
+async function remoteCall(path, body) {
+  const res = await fetch(remoteApi(path), body
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    : {});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data.error) data.error = 'The remote-games service didn’t answer. Check your internet.';
+  return data;
+}
+
+// Host: start the chosen game as a remote game for everyone in the lobby.
+async function startRemote(game, id) {
+  const host = app.host;
+  const missing = host.players.filter((p, i) => i > 0 && !p.conn);
+  if (missing.length) return toast(`${missing.map((p) => p.name).join(', ')} need${missing.length > 1 ? '' : 's'} to be connected to get a seat.`);
+  screen(h('h2', {}, 'Starting the remote game…'), h('p', { class: 'status mine' }, 'Setting it up online.'));
+  let made;
+  try {
+    made = await remoteCall('/tables', { gameId: id, names: host.players.map((p) => p.name), options: optionsFor(game) });
+  } catch {
+    made = { error: 'Couldn’t reach the remote-games service. Check your internet.' };
+  }
+  if (made.error) { toast(made.error); return showLobby(); }
+  handOutRemoteSeats(made, id, host.players.map((p) => p.name));
+}
+
+// Give every seated player their remote seat, then close the table.
+function handOutRemoteSeats(made, id, names) {
+  const host = app.host;
+  host.players.slice(0, names.length).forEach((p, i) => {
+    const seat = { code: made.code, token: made.seats[i].token, gameId: id, seat: i, names, added: Date.now() };
+    if (i === 0) saveRemoteSeat(seat);
+    else p.conn?.send({ t: 'remoteSeat', seat });
+  });
+  // The table's job is done: everyone now plays the remote game.
+  setTimeout(() => {
+    clearSavedTable();
+    host.closingOut = true;
+    endHosting(true, { keepSave: true });
+    openRemote(made.code);
+  }, 600);
+}
+
+// Player: the host started a remote game; keep the seat and switch to it.
+function joinRemoteFromTable(seat) {
+  const g = app.guest;
+  saveRemoteSeat(seat);
+  clearSeat();
+  if (g) {
+    g.reconnecting = false;
+    clearTimeout(g.retry);
+    clearInterval(g.heartbeat);
+    app.guest = null;
+    try { g.conn?.close(); } catch { /* already closed */ }
+  }
+  openRemote(seat.code);
+}
+
+function closeRemote() {
+  const r = app.remote;
+  if (!r) return;
+  r.closed = true;
+  clearTimeout(r.retry);
+  clearInterval(r.ping);
+  try { r.ws?.close(); } catch { /* already closed */ }
+  app.remote = null;
+}
+
+async function openRemote(code) {
+  closeRemote();
+  const seat = remoteSeats().find((s) => s.code === code);
+  if (!seat) {
+    return screen(
+      h('button', { class: 'back', onclick: showHome }, '‹ Home'),
+      h('h2', {}, 'Not seated on this phone'),
+      h('p', {}, 'This remote game was set up on another phone. Open it on the phone you used when the game started.'),
+    );
+  }
+  if (!remoteOn()) {
+    return screen(h('button', { class: 'back', onclick: showHome }, '‹ Home'), h('h2', {}, 'Remote games are turned off'),
+      h('p', {}, 'The remote-games address isn’t set in js/config.js.'));
+  }
+  const r = { code, seat, view: null, info: null, ws: null, closed: false };
+  app.remote = r;
+  screen(h('button', { class: 'back', onclick: () => { closeRemote(); showHome(); } }, '‹ Home'), h('p', { class: 'status mine' }, 'Loading your game…'));
+  try {
+    await loadGame(seat.gameId);
+  } catch {
+    if (app.remote === r) screen(h('button', { class: 'back', onclick: () => { closeRemote(); showHome(); } }, '‹ Home'),
+      h('p', { class: 'status' }, 'Couldn’t load the game. Check your internet and try again.'));
+    return;
+  }
+  if (app.remote !== r) return;
+  await refreshRemote(r);
+  // Already allowed notifications for another remote game? Sign this one up too.
+  if (r.info && !r.info.notify.on && !pushProblem() && Notification.permission === 'granted') {
+    await autoNotify(code);
+    await refreshRemote(r);
+  }
+  connectRemoteLive(r);
+}
+
+async function refreshRemote(r) {
+  let data;
+  try { data = await remoteCall(`/tables/${r.code}/view?token=${encodeURIComponent(r.seat.token)}`); } catch { data = { error: 'offline' }; }
+  if (app.remote !== r) return;
+  if (data.view) { r.view = data.view; r.info = data.info; renderRemote(r); return; }
+  if (/ended|doesn’t exist/.test(data.error || '')) return remoteEnded(r);
+  if (!r.view) {
+    screen(h('button', { class: 'back', onclick: () => { closeRemote(); showHome(); } }, '‹ Home'),
+      h('p', { class: 'status' }, data.error === 'offline' ? 'You’re offline. Connect to the internet to play your remote game.' : data.error),
+      h('button', { class: 'primary', onclick: () => refreshRemote(r) }, 'Try again'));
+  }
+}
+
+// Live updates while the game is open (falls back to checking every 30 seconds).
+function connectRemoteLive(r) {
+  if (r.closed || app.remote !== r) return;
+  let ws;
+  try {
+    ws = new WebSocket(remoteApi(`/tables/${r.code}/ws?token=${encodeURIComponent(r.seat.token)}`).replace(/^http/, 'ws'));
+  } catch { ws = null; }
+  if (!ws) { r.retry = setTimeout(() => { refreshRemote(r); connectRemoteLive(r); }, 30000); return; }
+  r.ws = ws;
+  ws.onmessage = (e) => {
+    if (e.data === 'pong') return;
+    let msg;
+    try { msg = JSON.parse(e.data); } catch { return; }
+    if (msg.t === 'ended') return remoteEnded(r);
+    if (msg.t === 'view' && app.remote === r) { r.view = msg.view; r.info = msg.info; renderRemote(r); }
+  };
+  ws.onclose = () => {
+    clearInterval(r.ping);
+    if (r.closed || app.remote !== r) return;
+    r.retry = setTimeout(() => { refreshRemote(r); connectRemoteLive(r); }, document.hidden ? 60000 : 5000);
+  };
+  clearInterval(r.ping);
+  r.ping = setInterval(() => { try { ws.send('ping'); } catch { /* reconnects on close */ } }, 30000);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && app.remote) refreshRemote(app.remote);
+});
+
+function remoteEnded(r) {
+  forgetRemoteSeat(r.code);
+  closeRemote();
+  screen(h('h2', {}, 'This remote game has ended'), h('p', {}, 'The host ended it.'), h('button', { class: 'primary big', onclick: showHome }, 'Home'));
+}
+
+async function sendRemoteMove(r, move) {
+  let data;
+  try { data = await remoteCall(`/tables/${r.code}/move`, { token: r.seat.token, move }); } catch { data = { error: 'You’re offline. Your move wasn’t sent.' }; }
+  if (app.remote !== r) return;
+  if (data.error) toast(data.error);
+  if (data.view) { r.view = data.view; r.info = data.info; renderRemote(r); }
+}
+
+function renderRemote(r) {
+  const game = getGame(r.seat.gameId);
+  if (!game || !r.view) return;
+  const info = r.info || {};
+  // Chime when another player's move makes it your turn (not when you open a game that's already waiting).
+  if (r.chimeReady) turnChime(r, info.yourTurn);
+  else { r.wasYourTurn = !!info.yourTurn; r.chimeReady = true; }
+  const table = h('div', { class: 'table' });
+  const waitingNames = (info.waiting || []).filter((i) => i !== info.seat).map((i) => info.names[i]);
+  screen(
+    h('div', { class: 'topbar' },
+      h('button', { class: 'back', onclick: () => { closeRemote(); showHome(); } }, '‹ Home'),
+      h('span', {}, `${game.name} · remote`),
+      h('button', { class: 'quiet small', onclick: () => showRemoteSettings(r) }, info.notify?.on ? '🔔' : '🔕')),
+    notifyCard(r),
+    info.over ? null : h('p', { class: 'note remote-note' }, info.yourTurn ? 'It’s your turn.' : waitingNames.length ? `Waiting on ${waitingNames.join(', ')}. You’ll get a notification when it’s your turn.` : ''),
+    table,
+    info.over ? h('div', { class: 'row' },
+      h('button', { class: 'quiet', onclick: () => { forgetRemoteSeat(r.code); closeRemote(); showHome(); } }, 'Remove from my games'),
+      info.host ? h('button', { class: 'quiet', onclick: () => endRemote(r) }, 'Close the game for everyone') : null) : null,
+  );
+  game.render(r.view, table, (move) => sendRemoteMove(r, move));
+}
+
+async function endRemote(r) {
+  if (!confirm('End this remote game for everyone? It can’t be resumed.')) return;
+  const data = await remoteCall(`/tables/${r.code}/end`, { token: r.seat.token }).catch(() => ({ error: 'Couldn’t reach the service.' }));
+  if (data.error) return toast(data.error);
+  remoteEnded(r);
+}
+
+// ----- notifications (only for remote games) -----
+
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent);
+const standalone = () => window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone === true;
+
+function pushProblem() {
+  if (window.TGHost) return 'The host app can’t show notifications. Open Table Games in Chrome on this phone to get turn notifications.';
+  if (isIOS() && !standalone()) return 'On iPhone, notifications work once Table Games is on your home screen: tap Share, then Add to Home Screen, then open it from there.';
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'This browser can’t show notifications. Try Chrome.';
+  if (Notification.permission === 'denied') return 'Notifications are blocked for this site. Allow them in your browser’s site settings, then come back.';
+  return null;
+}
+
+function notifyCard(r) {
+  if (r.info?.notify?.on || r.info?.over || r.dismissed) return null;
+  const problem = pushProblem();
+  return h('section', { class: 'game-banner notify-card' },
     h('div', {},
-      h('strong', {}, `Your seat at ${seat.host ? seat.host + '’s' : 'a'} table`),
-      h('span', {}, 'Go back to the table you left. Your seat and cards are waiting.')),
+      h('strong', {}, 'Turn on notifications'),
+      h('span', {}, problem || 'Get a notification when it’s your turn, and a morning reminder while your turn is waiting.')),
     h('div', { class: 'row' },
-      h('button', { class: 'primary', onclick: () => { if (!needName()) connectOnline(seat.hostId, seat.net, true); } }, 'Return to table'),
-      h('button', { class: 'quiet', onclick: () => { clearSeat(); showHome(); } }, 'Forget it')));
+      problem ? null : h('button', { class: 'primary', onclick: () => enableNotifications(r) }, 'Turn on'),
+      h('button', { class: 'quiet', onclick: () => { r.dismissed = true; renderRemote(r); } }, 'Not now')));
+}
+
+function urlKey(b64) {
+  const s = atob(b64.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64.length + 3) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+
+async function phoneSubscription(ask) {
+  if (pushProblem()) return null;
+  if (Notification.permission !== 'granted') {
+    if (!ask) return null;
+    if ((await Notification.requestPermission()) !== 'granted') return null;
+  }
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) {
+    const { publicKey } = await remoteCall('/vapid');
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlKey(publicKey) });
+  }
+  return sub.toJSON();
+}
+
+async function enableNotifications(r) {
+  let sub = null;
+  try { sub = await phoneSubscription(true); } catch { sub = null; }
+  if (!sub) { toast(pushProblem() || 'Notifications weren’t turned on.'); return renderRemote(r); }
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  // The same phone gets notifications for every remote game it's seated at.
+  for (const seat of remoteSeats()) {
+    const data = await remoteCall(`/tables/${seat.code}/notify`, { token: seat.token, subscription: sub, tz, test: seat.code === r.code }).catch(() => null);
+    if (seat.code === r.code && data?.info) r.info = data.info;
+  }
+  toast('Notifications are on.');
+  renderRemote(r);
+}
+
+// A newly joined remote game: if this phone already allows notifications, sign it up quietly.
+async function autoNotify(code) {
+  try {
+    const sub = await phoneSubscription(false);
+    const seat = remoteSeats().find((s) => s.code === code);
+    if (sub && seat) await remoteCall(`/tables/${code}/notify`, { token: seat.token, subscription: sub, tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  } catch { /* the card offers it instead */ }
+}
+
+function showRemoteSettings(r) {
+  const info = r.info || {};
+  const hours = [[null, 'Off'], [6, '6 a.m.'], [7, '7 a.m.'], [8, '8 a.m.'], [9, '9 a.m.'], [10, '10 a.m.'], [12, 'Noon'], [18, '6 p.m.'], [20, '8 p.m.']];
+  const save = async (body) => {
+    const data = await remoteCall(`/tables/${r.code}/notify`, { token: r.seat.token, ...body }).catch(() => null);
+    if (data?.info) r.info = data.info;
+    toast(data?.info ? 'Saved' : 'Couldn’t save. Check your internet.');
+    showRemoteSettings(r);
+  };
+  screen(
+    h('button', { class: 'back', onclick: () => renderRemote(r) }, '‹ Back to the game'),
+    h('h2', {}, 'Notifications'),
+    h('p', {}, info.notify?.on ? 'This phone gets a notification when it’s your turn in this game.' : 'Notifications are off for this game.'),
+    info.notify?.on
+      ? h('button', { class: 'big', onclick: () => save({ subscription: null }) }, 'Turn off for this game')
+      : h('button', { class: 'primary big', onclick: async () => { await enableNotifications(r); showRemoteSettings(r); } }, 'Turn on'),
+    h('label', { class: 'field option' }, h('span', {}, 'Morning reminder while your turn is waiting'),
+      h('select', { onchange: (e) => save({ hour: e.target.value === '' ? null : Number(e.target.value) }) },
+        hours.map(([v, t]) => h('option', { value: v ?? '', selected: (info.notify?.hour ?? 8) === v }, t)))),
+    h('p', { class: 'note' }, pushProblem() || ''),
+  );
+}
+
+// Home screen: the remote games this phone is seated at.
+function remoteGamesSection() {
+  const seats = remoteSeats();
+  if (!seats.length || !remoteOn()) return null;
+  const list = h('ul', { class: 'remote-list' });
+  seats.forEach((seat) => {
+    const entry = catalogEntry(seat.gameId);
+    const status = h('span', { class: 'remote-status' }, '…');
+    list.append(h('li', {},
+      h('button', { class: 'remote-game', onclick: () => openRemote(seat.code) },
+        h('strong', {}, entry ? entry.name : seat.gameId),
+        h('span', {}, seat.names.filter((_, i) => i !== seat.seat).join(', ')),
+        status)));
+    remoteCall(`/tables/${seat.code}/view?token=${encodeURIComponent(seat.token)}`).then((d) => {
+      if (d.info) {
+        status.textContent = d.info.over ? 'Game over' : d.info.yourTurn ? 'Your turn' : `Waiting on ${d.info.waiting.map((i) => d.info.names[i]).join(', ')}`;
+        status.classList.toggle('yours', !!d.info.yourTurn);
+      } else if (/ended|doesn’t exist/.test(d.error || '')) {
+        forgetRemoteSeat(seat.code);
+        status.textContent = 'Ended';
+      } else status.textContent = '';
+    }).catch(() => { status.textContent = ''; });
+  });
+  return h('section', { class: 'remote-games' }, h('h3', { class: 'section' }, 'Your remote games'), list);
+}
+
+// ---------- settings: turn chime (all games) ----------
+// A short chime when it becomes your turn, in every game: around a table
+// (host or player) and remote games that are open on the screen.
+// Saved on this phone only.
+
+const SETTINGS_KEY = 'tg-settings';
+const CHIME_VOLUMES = { soft: 0.12, medium: 0.3, loud: 0.6 };
+
+function settings() {
+  const s = readJSON(SETTINGS_KEY) || {};
+  return { chime: s.chime !== false, volume: CHIME_VOLUMES[s.volume] ? s.volume : 'medium' };
+}
+
+function saveSettings(changes) {
+  writeJSON(SETTINGS_KEY, { ...settings(), ...changes });
+}
+
+// Phones only allow sound after the person has tapped the page, so the audio
+// is switched on with the first tap and reused after that.
+let audioCtx = null;
+function audio() {
+  if (!audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    try { audioCtx = new Ctx(); } catch { return null; }
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+window.addEventListener('pointerdown', () => audio(), { capture: true });
+
+// Two soft bell tones, rising (about half a second).
+function playChime(force) {
+  const set = settings();
+  if (!force && !set.chime) return;
+  const ctx = audio();
+  if (!ctx) return;
+  const peak = CHIME_VOLUMES[set.volume];
+  const start = ctx.currentTime + 0.02;
+  [[784, 0], [1175, 0.16]].forEach(([freq, delay]) => {
+    [1, 2.01].forEach((mult, k) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq * mult;
+      const t = start + delay;
+      const level = k ? peak * 0.18 : peak;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(level, t + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.95);
+    });
+  });
+}
+
+// Who a game is waiting on: the game says (waitingFor), or whoever's turn it is.
+function waitingSeats(game, state) {
+  if (!game || !state) return [];
+  try {
+    if (game.viewFor(state, 0).winner != null) return [];
+    if (typeof game.waitingFor === 'function') return game.waitingFor(state) || [];
+  } catch { return []; }
+  return typeof state.turn === 'number' ? [state.turn] : [];
+}
+
+// Chime once when this phone's turn starts (not again while it's still your turn).
+function turnChime(holder, yourTurn) {
+  if (yourTurn && !holder.wasYourTurn) playChime();
+  holder.wasYourTurn = !!yourTurn;
+}
+
+function showSettings() {
+  const set = settings();
+  const back = () => showHome();
+  screen(
+    h('button', { class: 'back', onclick: back }, '‹ Home'),
+    h('h2', {}, 'Settings'),
+    h('section', { class: 'settings-group' },
+      h('h3', { class: 'section' }, 'Turn chime'),
+      h('label', { class: 'switch-row' },
+        h('span', {}, h('strong', {}, 'Chime when it’s my turn'), h('small', {}, 'Plays in every game while Table Games is open on this phone.')),
+        h('input', {
+          type: 'checkbox', role: 'switch', checked: set.chime, 'aria-label': 'Chime when it’s my turn',
+          onchange: (e) => { saveSettings({ chime: e.target.checked }); if (e.target.checked) playChime(true); showSettings(); },
+        })),
+      h('label', { class: 'field option' }, h('span', {}, 'Chime volume'),
+        h('select', {
+          'aria-label': 'Chime volume', disabled: !set.chime,
+          onchange: (e) => { saveSettings({ volume: e.target.value }); playChime(true); },
+        }, [['soft', 'Soft'], ['medium', 'Medium'], ['loud', 'Loud']].map(([v, t]) => h('option', { value: v, selected: set.volume === v }, t)))),
+      h('button', { class: 'quiet', onclick: () => playChime(true) }, '🔔 Play the chime'),
+      h('p', { class: 'note' }, 'If you don’t hear it, check that your phone isn’t on silent and the media volume is up.')),
+  );
 }
 
 // ---------- home ----------
@@ -510,24 +1057,21 @@ function showHome() {
     h('header', { class: 'hero' },
       h('h1', {}, 'Table Games'),
       h('p', {}, 'Card games across everyone’s phones. No internet needed — just the same Wi‑Fi or hotspot.')),
-    pausedTableBanner(),
-    seatBanner(),
+    pausedTablesSection(),
+    seatsSection(),
+    remoteGamesSection(),
     nameField(),
     h('div', { class: 'stack' },
       h('button', {
         class: 'primary big',
         onclick: () => {
           if (needName()) return;
-          if (savedTable()) {
-            if (!confirm('You have a paused table. Starting a new one ends it for everyone. Continue?')) return;
-            app.afterEnding = startHosting;
-            return resumeTable({ endOnly: true });
-          }
-          startHosting();
+          startHosting(); // any paused tables stay paused
         },
       }, 'Host a game'),
       h('button', { class: 'big', onclick: () => { if (!needName()) showJoinScan(); } }, 'Join a game'),
       h('button', { class: 'quiet', onclick: showLibrary }, 'Games & offline downloads'),
+      h('button', { class: 'quiet', onclick: showSettings }, 'Settings'),
       app.local ? null : h('button', { class: 'quiet', onclick: () => showOfflineHelp(showHome) }, 'Hosting with no internet?')),
     h('p', { class: 'note' },
       'Going somewhere without internet? Open Games & offline downloads first and save the games you want.'),
@@ -995,6 +1539,39 @@ function renderOptions() {
   renderPartners();
 }
 
+// ---------- how you'll play: around a table, or remote ----------
+
+function remoteChoice() {
+  const host = app.host;
+  const game = host && getGame(host.gameId);
+  return !!(game && game.remote && remoteOn());
+}
+
+function renderPlayMode() {
+  const host = app.host;
+  const box = document.getElementById('playmode');
+  if (!host || !box) return;
+  const on = remoteChoice();
+  const mode = on && host.playMode === 'remote' ? 'remote' : 'table';
+  const key = `${on}|${mode}`;
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.hidden = !on;
+  if (!on) return box.replaceChildren();
+  box.replaceChildren(
+    h('label', { class: 'field option' }, h('span', {}, 'How you’ll play'),
+      h('select', {
+        'aria-label': 'How you’ll play',
+        onchange: (e) => { host.playMode = e.target.value; sendToGuests(lobbyMessage); updateLobby(); },
+      },
+      h('option', { value: 'table', selected: mode === 'table' }, 'Around a table'),
+      h('option', { value: 'remote', selected: mode === 'remote' }, 'Remote — turns as time allows'))),
+    h('p', { class: 'note' }, mode === 'remote'
+      ? 'The game moves online. Everyone plays their turn whenever they get to it, and gets a phone notification when it’s their turn. Everyone at this table now gets a seat.'
+      : 'Everyone plays together now, on this table.'),
+  );
+}
+
 // ---------- partners (team games) ----------
 // A game with `teams` seats partners across the table: seats 1 & 3 vs 2 & 4.
 // The host stays in seat 1, so choosing the host's partner sets both teams.
@@ -1058,6 +1635,7 @@ function lobbyMessage() {
     t: 'lobby', players: app.host.players.map((p) => p.name), gameId: app.host.gameId, rules: rulesText(game),
     inGame: !!app.host.state, // a game is still going: seated players stay at the table
     teams: teamsText(),
+    remote: remoteChoice() && app.host.playMode === 'remote',
   };
 }
 
@@ -1171,6 +1749,7 @@ function showLobby() {
     h('h3', { class: 'section' }, 'Game'),
     gamePicker(),
     h('div', { class: 'options', id: 'options' }),
+    h('section', { class: 'playmode', id: 'playmode', hidden: true }),
     h('section', { class: 'partners', id: 'partners', hidden: true }),
     h('p', { class: 'rules', id: 'rules' }),
     // The game code, with the waiting room and player list right below it.
@@ -1382,6 +1961,7 @@ function updateLobby() {
   const game = getGame(host.gameId);
   // Only touch what changed, so a tap that's in progress (like Start) isn't lost.
   setText(document.getElementById('rules'), rulesText(game));
+  renderPlayMode();
   renderPartners();
 
   const playersKey = host.players.map((p) => `${p.name}:${!!p.conn}`).join('|');
@@ -1437,7 +2017,7 @@ function updateLobby() {
   }
   const canStart = count >= game.minPlayers && count <= game.maxPlayers;
   if (start.disabled !== !canStart) start.disabled = !canStart;
-  setText(start, canStart ? `Start ${game.name}`
+  setText(start, canStart ? (remoteChoice() && host.playMode === 'remote' ? `Start ${game.name} as a remote game` : `Start ${game.name}`)
     : count < game.minPlayers ? `${game.name} needs ${game.minPlayers}${game.maxPlayers > game.minPlayers ? '–' + game.maxPlayers : ''} players`
       : `${game.name} allows up to ${game.maxPlayers} players`);
 }
@@ -1577,6 +2157,7 @@ function startGame(gameId) {
     toast(`${game.name} needs ${game.minPlayers}–${game.maxPlayers} players.`);
     return showLobby();
   }
+  if (game.remote && remoteOn() && host.playMode === 'remote') return startRemote(game, id);
   host.playing = id;
   host.state = game.setup(host.players.map((p) => p.name), optionsFor(game));
   host.onTable = true;
@@ -1599,12 +2180,15 @@ function sendView(seat) {
   const game = getGame(host.playing);
   const p = host.players[seat];
   if (seat >= host.state.names.length) return; // joined mid-game; plays next round
-  if (p && p.conn) p.conn.send({ t: 'view', gameId: host.playing, view: game.viewFor(host.state, seat) });
+  if (p && p.conn) {
+    p.conn.send({ t: 'view', gameId: host.playing, view: game.viewFor(host.state, seat), yourTurn: waitingSeats(game, host.state).includes(seat) });
+  }
 }
 
 function sendAllViews() {
   const host = app.host;
   host.players.forEach((_, seat) => { if (seat > 0) sendView(seat); });
+  turnChime(host, waitingSeats(getGame(host.playing), host.state).includes(0));
   if (host.onTable) renderHostTable();
   else updateGameBanner(); // the host is in the lobby: just refresh the "game in progress" banner
 }
@@ -1624,6 +2208,7 @@ function hostMove(seat, move) {
 
 function renderHostTable() {
   const host = app.host;
+  if (host.movingToRemote) return showMoveToRemote();
   const game = getGame(host.playing);
   const view = game.viewFor(host.state, 0);
   host.onTable = true;
@@ -1724,8 +2309,8 @@ function joinWithCode(code) {
 // One-scan join: connect through the introduction service, then wait to be let in.
 function joinOnline(hostId, net) {
   // Coming back to a table this phone already has a seat at: go straight in.
-  const seat = savedSeat();
-  if (app.name && seat && seat.hostId === hostId) return connectOnline(hostId, net || seat.net, true);
+  const seat = savedSeat(hostId);
+  if (app.name && seat) return connectOnline(hostId, net || seat.net, true);
   screen(
     h('h2', {}, 'Join a game'),
     h('p', { class: 'note' }, net === 'online'
@@ -1752,9 +2337,9 @@ async function connectOnline(hostId, net, returning) {
     if (app.guest !== g) return;
     const gone = err && err.type === 'peer-unavailable';
     // The host has paused this table: wait in the seat for them to come back.
-    if (gone && savedSeat()?.hostId === hostId) {
+    if (gone && savedSeat(hostId)) {
       g.hostAway = true;
-      g.host = savedSeat().host;
+      g.host = savedSeat(hostId).host;
       return startReconnecting(g);
     }
     app.guest = null;
@@ -1992,6 +2577,7 @@ function onHostMessage(msg) {
     return;
   }
   if (msg.t === 'chatClear') { chatState.msgs = []; renderChat(); return; }
+  if (msg.t === 'remoteSeat' && msg.seat && msg.seat.code) return joinRemoteFromTable(msg.seat);
   if (msg.t === 'tableEnded') return tableEnded();
   if (msg.t === 'hostPaused') {
     g.hostAway = true;
@@ -2015,6 +2601,7 @@ function onHostMessage(msg) {
     g.players = msg.players;
     g.rules = msg.rules;
     g.teams = msg.teams || null;
+    g.remote = !!msg.remote;
     if (msg.inGame && g.view) return; // the host is just visiting the lobby; stay in the game
     g.gameId = msg.gameId;
     g.view = null;
@@ -2023,6 +2610,8 @@ function onHostMessage(msg) {
   } else if (msg.t === 'view') {
     g.gameId = msg.gameId;
     g.view = msg.view;
+    // Older host versions don't say; most games show whose turn it is in the view.
+    turnChime(g, msg.yourTurn ?? (msg.view && msg.view.winner == null && msg.view.turn === msg.view.seat));
     ensureGame(msg.gameId).then(renderGuestTable, () => {
       screen(h('h2', {}, 'Couldn’t load the game'),
         h('p', {}, 'Your phone couldn’t get this game. Ask the host to go back to the lobby and start again.'));
@@ -2041,6 +2630,7 @@ function showGuestLobby() {
     entry ? h('p', { class: 'rules' }, h('strong', {}, entry.name + '. '), g.rules || '') : null,
     entry && !ready ? h('p', { class: 'note' }, 'Getting the game ready on your phone…') : null,
     g.teams ? h('p', { class: 'teams-line' }, g.teams) : null,
+    g.remote ? h('p', { class: 'note' }, 'This will be a remote game: play your turns whenever you like. You’ll be asked to allow notifications so you know when it’s your turn.') : null,
     g.players.length ? h('ol', { class: 'players' }, g.players.map((n) => h('li', {}, n))) : null,
     h('p', { class: 'status' }, `Waiting for ${g.host || 'the host'} to start…`),
   );
@@ -2079,6 +2669,8 @@ function route() {
   const hash = location.hash;
   history.replaceState(null, '', location.pathname);
   if (app.local && !app.local.isHostPhone) return hash.includes('lhost') ? showLocalJoinHome() : showHome();
+  const remote = (hash.match(/[#&]remote=([a-z0-9]+)/) || [])[1];
+  if (remote) return openRemote(remote);
   const hostId = extractHostId(hash);
   const join = extractCode(hash, 'join');
   const reply = extractCode(hash, 'reply');
@@ -2091,6 +2683,15 @@ function route() {
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
+
+// A notification tapped while the app is already open changes only the #part
+// of the address: open that remote game.
+window.addEventListener('hashchange', () => {
+  const code = (location.hash.match(/[#&]remote=([a-z0-9]+)/) || [])[1];
+  if (!code) return;
+  history.replaceState(null, '', location.pathname);
+  if (!app.host && !app.guest) openRemote(code);
+});
 
 if (new URLSearchParams(location.search).has('debug')) window.__tg = app; // for testing only
 

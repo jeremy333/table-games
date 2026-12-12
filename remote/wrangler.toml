@@ -1,0 +1,17 @@
+# The remote-games service on Cloudflare. Deployed automatically by GitHub
+# (.github/workflows/build-host-app.yml) once the Cloudflare secrets are set.
+name = "table-games-remote"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+[[durable_objects.bindings]]
+name = "TABLE"
+class_name = "Table"
+
+[[durable_objects.bindings]]
+name = "KEYS"
+class_name = "Keys"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Table", "Keys"]

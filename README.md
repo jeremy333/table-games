@@ -50,6 +50,20 @@ The host's phone saves the table after every move, so the game pauses instead of
 - **Players can leave too:** tap **Leave for now**, then later open Table Games and tap **Return to table**, or open the same game link again.
 - **Ending it:** the host taps **End it** (on the home screen) or **End the table for everyone** (under Leave). Every phone is told the table is over.
 
+## Several games at once
+
+A phone can have several tables paused at once. Leave a table with **Pause and leave**, start or resume another, and every paused table stays on the home screen under **Your paused tables** with **Resume**, **Move to remote** and **End it**. Players see **Your seats at other tables** and can return to any of them. One table is live on a phone at a time. Remote games can all run at once.
+
+**Move to remote** (from the home screen or **Leave**) continues a game in progress as a remote game, with everyone in the same seat. Each player needs to be connected for a moment to get their seat.
+
+**Turn chime:** home screen → **Settings**. Each phone chooses on/off and volume.
+
+## Remote games (play over days)
+
+Games marked for it (MergeHotels so far) can be played remotely: pick the game in the lobby, set **How you’ll play** to **Remote**, and start. Everyone at the table gets a seat; the game then lives online, so players take their turns whenever they like. Each player is asked to allow phone notifications and gets one when it's their turn, plus a morning reminder while their turn is waiting. Remote games show on the home screen under **Your remote games**.
+
+Remote games run on a free Cloudflare service in the `remote` folder. GitHub deploys it automatically once two repository secrets are set: `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Then paste the service's address into `js/config.js` (`REMOTE_URL`). Notifications work in Chrome on Android, and on iPhone once Table Games is added to the home screen.
+
 ## Offline
 
 On the home screen, **Games & offline downloads** lets anyone search the games and download them (or **Download all**) before going somewhere with no internet. Games you open are saved automatically too. If a player's phone is missing the game the host picks, the host's phone sends it over, even offline.

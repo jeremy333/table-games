@@ -31,6 +31,9 @@ export default {
   rules: 'One or two sentences shown in the lobby.', // or rules(options) { return '...' }
   options: [ ... ],          // optional table settings (see below)
   styles: `...css...`,       // optional styles used only by this game
+  remote: true,              // optional: can also be played as a remote game over days, with
+                             // turn notifications. Add waitingFor(state) { return [seats] } if more
+                             // than state.turn can be waited on (like everyone confirming something).
   teams: true,               // optional: partners sit across (seats 1 & 3 vs 2 & 4), and the
                              // host picks partners in the lobby. Can be teams(options) { ... }
 

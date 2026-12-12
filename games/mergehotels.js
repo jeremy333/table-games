@@ -276,6 +276,14 @@ const game = {
   tags: ['board', 'strategy', 'tiles', 'stocks', 'shares', 'money', 'business', 'hotels', 'mergers', 'classic', 'acquire', 'family'],
   minPlayers: 2,
   maxPlayers: 6,
+  remote: true, // can be played as a remote game, over days, with turn notifications
+  // Who the game is waiting on (used for remote turn notifications).
+  waitingFor(s) {
+    if (s.phase === 'over') return [];
+    if (s.phase === 'dispose') return [s.pending.deciders[s.pending.di]];
+    if (s.phase === 'review') return s.names.map((_, i) => i).filter((i) => !s.pending.acks.includes(i));
+    return [s.turn];
+  },
   options: [
     { id: 'open', label: 'Cash and shares', type: 'select', default: 'hidden',
       choices: [['hidden', 'Hidden — you see only your own'], ['open', 'Open — everyone sees everything']] },

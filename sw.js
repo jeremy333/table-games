@@ -2,7 +2,7 @@
 // Core files are saved automatically. Games are saved separately when someone
 // opens or downloads them (see js/library.js), so adding a game never needs a
 // change here. When you change a core file, bump VERSION.
-const VERSION = 'v23';
+const VERSION = 'v26';
 const GAME_CACHE = 'tg-games'; // kept across versions
 const CORE = [
   './',
@@ -61,5 +61,38 @@ self.addEventListener('fetch', (e) => {
       const hit = await caches.match(e.request, { ignoreSearch: true });
       return hit || (e.request.mode === 'navigate' ? caches.match('index.html') : Response.error());
     }
+  })());
+});
+
+// Remote games: show a turn notification sent by the remote-games service.
+self.addEventListener('push', (e) => {
+  let msg = {};
+  try { msg = e.data ? e.data.json() : {}; } catch { msg = { title: 'Table Games', body: e.data ? e.data.text() : '' }; }
+  e.waitUntil(self.registration.showNotification(msg.title || 'Table Games', {
+    body: msg.body || '',
+    icon: 'icon-192.png',
+    badge: 'icon-192.png',
+    tag: msg.tag || 'table-games',
+    renotify: true,
+    data: { url: msg.url || './' },
+  }));
+});
+
+// Tapping a notification opens the game (or brings the open app to it).
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const target = new URL(e.notification.data?.url || './', self.registration.scope);
+  // Open the remote game on this site even if the link was made for another address.
+  const url = new URL(self.registration.scope);
+  url.hash = target.hash;
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const w of wins) {
+      if (w.url.startsWith(self.registration.scope)) {
+        await w.focus();
+        return w.navigate(url.href).catch(() => self.clients.openWindow(url.href));
+      }
+    }
+    return self.clients.openWindow(url.href);
   })());
 });
