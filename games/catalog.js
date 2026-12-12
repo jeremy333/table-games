@@ -157,4 +157,13 @@ export const CATALOG = [
     blurb: 'Three in a row wins. Quick to learn, quick to play.',
     tags: ['board', 'classic', 'quick', 'easy', 'kids', 'two-player', 'noughts and crosses', 'x and o'],
   },
+  {
+    id: 'mergehotels (1)',
+    file: 'mergehotels (1).js',
+    name: 'MergeHotels',
+    min: 2,
+    max: 6,
+    blurb: 'Build hotel chains, buy shares, and merge for big bonuses. Richest player wins.',
+    tags: ['board', 'strategy', 'tiles', 'stocks', 'shares', 'money', 'business', 'hotels', 'mergers', 'classic', 'acquire', 'family'],
+  },
 ];
