@@ -56,7 +56,7 @@ A phone can have several tables paused at once. Leave a table with **Pause and l
 
 **Move to remote** (from the home screen or **Leave**) continues a game in progress as a remote game, with everyone in the same seat. Each player needs to be connected for a moment to get their seat.
 
-**Turn chime:** home screen → **Settings**. Each phone chooses on/off and volume.
+**Turn chime:** the 🔔 switch on the home screen. Each phone chooses on or off.
 
 ## Remote games (play over days)
 

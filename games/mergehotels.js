@@ -737,6 +737,12 @@ const game = {
             btn('−', '', () => { ui.buys[c.c] = q - 1; redraw(); }, q <= 0),
             el('strong', '', String(q)),
             btn('+', '', () => { ui.buys[c.c] = q + 1; redraw(); }, total >= 3 || q >= c.bank || cost + c.price > view.me.cash));
+          // Quick pick: 3 shares of this chain (replaces any other picks; still needs the Buy button).
+          if (c.bank >= 3 && c.price * 3 <= view.me.cash) {
+            const b3 = btn('Buy 3', 'mh-buy3' + (q === 3 ? ' on' : ''), () => { ui.buys = { [c.c]: 3 }; redraw(); }, q === 3);
+            b3.setAttribute('aria-label', `Pick 3 ${c.name} shares for ${money(c.price * 3)}`);
+            name.append(b3);
+          }
         }
         row.append(st);
       }
@@ -820,6 +826,9 @@ button.mh-cell { cursor: pointer; }
 .mh-buy button { padding: 0; min-height: 2.1rem; font-size: 1.1rem; }
 .mh-buy strong { text-align: center; }
 .mh-buycol { text-align: center; }
+.mh-hotels.buying .mh-name { flex-wrap: wrap; row-gap: 0.2rem; }
+.mh-buy3 { min-height: 1.7rem; padding: 0 0.45rem; font-size: 0.72rem; font-weight: 700; border-radius: 6px; border: 1.5px solid var(--brass); color: var(--brass); background: transparent; }
+.mh-buy3.on, .mh-buy3:disabled { background: var(--brass); color: #1a1a1a; opacity: 1; }
 .mh-others { color: var(--muted); font-size: 0.78rem; padding: 0 0 0.2rem 0.3rem; }
 .mh-total { margin-top: 0.4rem; }
 .mh-merger { border: 1.5px solid var(--brass); border-radius: 12px; padding: 0.5rem 0.8rem 0.7rem; margin: 0.2rem 0 0.8rem; background: rgba(212, 173, 58, 0.07); }

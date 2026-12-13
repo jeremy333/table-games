@@ -1019,28 +1019,15 @@ function turnChime(holder, yourTurn) {
   holder.wasYourTurn = !!yourTurn;
 }
 
-function showSettings() {
+// The chime switch on the home screen.
+function chimeToggle() {
   const set = settings();
-  const back = () => showHome();
-  screen(
-    h('button', { class: 'back', onclick: back }, '‹ Home'),
-    h('h2', {}, 'Settings'),
-    h('section', { class: 'settings-group' },
-      h('h3', { class: 'section' }, 'Turn chime'),
-      h('label', { class: 'switch-row' },
-        h('span', {}, h('strong', {}, 'Chime when it’s my turn'), h('small', {}, 'Plays in every game while Table Games is open on this phone.')),
-        h('input', {
-          type: 'checkbox', role: 'switch', checked: set.chime, 'aria-label': 'Chime when it’s my turn',
-          onchange: (e) => { saveSettings({ chime: e.target.checked }); if (e.target.checked) playChime(true); showSettings(); },
-        })),
-      h('label', { class: 'field option' }, h('span', {}, 'Chime volume'),
-        h('select', {
-          'aria-label': 'Chime volume', disabled: !set.chime,
-          onchange: (e) => { saveSettings({ volume: e.target.value }); playChime(true); },
-        }, [['soft', 'Soft'], ['medium', 'Medium'], ['loud', 'Loud']].map(([v, t]) => h('option', { value: v, selected: set.volume === v }, t)))),
-      h('button', { class: 'quiet', onclick: () => playChime(true) }, '🔔 Play the chime'),
-      h('p', { class: 'note' }, 'If you don’t hear it, check that your phone isn’t on silent and the media volume is up.')),
-  );
+  return h('label', { class: 'switch-row chime-row' },
+    h('span', {}, h('strong', {}, '🔔 Turn chime'), h('small', {}, 'Plays when it’s your turn, in every game, on this phone.')),
+    h('input', {
+      type: 'checkbox', role: 'switch', checked: set.chime, 'aria-label': 'Turn chime',
+      onchange: (e) => { saveSettings({ chime: e.target.checked }); if (e.target.checked) playChime(true); },
+    }));
 }
 
 // ---------- home ----------
@@ -1071,8 +1058,8 @@ function showHome() {
       }, 'Host a game'),
       h('button', { class: 'big', onclick: () => { if (!needName()) showJoinScan(); } }, 'Join a game'),
       h('button', { class: 'quiet', onclick: showLibrary }, 'Games & offline downloads'),
-      h('button', { class: 'quiet', onclick: showSettings }, 'Settings'),
       app.local ? null : h('button', { class: 'quiet', onclick: () => showOfflineHelp(showHome) }, 'Hosting with no internet?')),
+    chimeToggle(),
     h('p', { class: 'note' },
       'Going somewhere without internet? Open Games & offline downloads first and save the games you want.'),
   );

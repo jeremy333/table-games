@@ -426,3 +426,5 @@ body.has-chat main { padding-bottom: 5.5rem; }
 .move-list li { display: flex; justify-content: space-between; gap: 0.6rem; }
 .move-list .ready { color: var(--brass); font-weight: 600; }
 .move-list .waiting { color: var(--muted); }
+
+.chime-row { margin: 0.9rem 0 0.4rem; }
