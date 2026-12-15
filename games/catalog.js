@@ -166,4 +166,13 @@ export const CATALOG = [
     blurb: 'Build hotel chains, buy shares, and merge for big bonuses. Richest player wins.',
     tags: ['board', 'strategy', 'tiles', 'stocks', 'shares', 'money', 'business', 'hotels', 'mergers', 'classic', 'acquire', 'family'],
   },
+  {
+    id: 'wild-eleven',
+    file: 'wild-eleven.js',
+    name: 'Wild Eleven',
+    min: 2,
+    max: 7,
+    blurb: 'Five-suit rummy over 11 rounds, with a wild card that changes every round.',
+    tags: ['cards', 'rummy', 'five crowns', 'family', 'wild cards', 'books', 'runs', 'group'],
+  },
 ];
